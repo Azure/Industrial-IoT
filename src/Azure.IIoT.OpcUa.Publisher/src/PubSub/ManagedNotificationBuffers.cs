@@ -217,6 +217,8 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         /// </summary>
         public DataValue Value => Fields.Count == 0 ? new DataValue() : Fields[0].Value;
 
+        internal NamespaceTable? NamespaceUris { get; init; }
+
         /// <summary>
         /// Creates another notification referring to the same values.
         /// </summary>
@@ -237,7 +239,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             //
             return Kind == ManagedPubSubNotificationKind.KeepAlive
                 ? KeepAlive(DataSetName, Timestamp)
-                : new ManagedPubSubNotification(DataSetName, Timestamp, Kind, Fields, Frame);
+                : new ManagedPubSubNotification(DataSetName, Timestamp, Kind, Fields, Frame)
+                {
+                    NamespaceUris = NamespaceUris
+                };
         }
 
         internal static ManagedPubSubNotification CreateBarrier(string dataSetName,
@@ -762,6 +767,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 return new DataSetMetaDataType
                 {
                     Name = _dataSetName,
+                    Namespaces = _namespaceUris,
                     Fields = _knownFields
                         .OrderBy(field => field.Key, StringComparer.Ordinal)
                         .Select(field => new FieldMetaData
@@ -777,6 +783,18 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                         MajorVersion = 1
                     }
                 };
+            }
+        }
+
+        internal ArrayOf<string> NamespaceUris
+        {
+            get
+            {
+                lock (_stateGate)
+                {
+                    return _namespaceUris.Count > 1 ? _namespaceUris :
+                        (_resolvedMetaData ?? _source.MetaData)?.Namespaces ?? [];
+                }
             }
         }
 
@@ -933,7 +951,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     continue;
                 }
                 long sequence;
-                var metadataChanged = false;
+                var metadataChanged = UpdateNamespaces(copy.NamespaceUris);
                 if (copy.Kind == ManagedPubSubNotificationKind.MetaData)
                 {
                     //
@@ -1040,6 +1058,25 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     Interlocked.Decrement(ref _pendingCount);
                     throw;
                 }
+            }
+        }
+
+        private bool UpdateNamespaces(NamespaceTable? namespaceUris)
+        {
+            if (namespaceUris is null)
+            {
+                return false;
+            }
+            lock (_stateGate)
+            {
+                if (ReferenceEquals(_namespaceTable, namespaceUris) &&
+                    _namespaceUris.Count == namespaceUris.Count)
+                {
+                    return false;
+                }
+                _namespaceTable = namespaceUris;
+                _namespaceUris = namespaceUris.ToArray();
+                return _resolvedMetaData is null;
             }
         }
 
@@ -1152,6 +1189,8 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         private readonly IManagedPubSubDataPublicationObserver? _observer;
         private readonly PubSubFieldEncoding _fieldEncoding;
         private DataSetMetaDataType? _resolvedMetaData;
+        private NamespaceTable? _namespaceTable;
+        private ArrayOf<string> _namespaceUris;
         private Task? _pump;
         private int _keyFrameRequested;
         private int _pendingCount;

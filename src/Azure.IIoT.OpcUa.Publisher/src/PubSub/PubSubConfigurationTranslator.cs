@@ -111,6 +111,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 //
                 writers[writer.DataSetWriterId] = new PubSubShadowWriterProfile
                 {
+                    DataSetName = writer.DataSetName,
                     DataSetMessageContentMask = writer.MessageSettings
                         .TryGetValue(out JsonDataSetWriterMessageDataType? json) && json is not null
                             ? json.DataSetMessageContentMask

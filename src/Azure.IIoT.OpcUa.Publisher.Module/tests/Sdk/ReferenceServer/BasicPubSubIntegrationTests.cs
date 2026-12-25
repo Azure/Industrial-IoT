@@ -93,6 +93,20 @@ namespace Azure.IIoT.OpcUa.Publisher.Module.Tests.Sdk.ReferenceServer
         }
 
         [Fact]
+        public async Task ReversibleModelChangeEventUsesNamespaceUriWithoutMetadataAsync()
+        {
+            var messages = await ProcessMessagesAsync(
+                nameof(ReversibleModelChangeEventUsesNamespaceUriWithoutMetadataAsync),
+                "./Resources/ModelChanges.json", TimeSpan.FromMinutes(2), 1,
+                messageType: "ua-data",
+                arguments: ["--mm=FullNetworkMessages", "--me=JsonReversible", "--strict=true", "--dm"]);
+
+            var payload = Assert.Single(messages).Message.GetProperty("Messages")[0]
+                .GetProperty("Payload");
+            AssertEventTypeNodeId(payload, "ReferenceChange");
+        }
+
+        [Fact]
         public async Task CanSendDataItemButNotMetaDataWhenMetaDataIsDisabledTestAsync()
         {
             // Arrange

@@ -400,6 +400,10 @@ IMPORTANT: Depending on the number of members in an event type and their data ty
 
 ### Reversible encoding
 
+In OPC Publisher 3.0, `JsonReversible` and `JsonReversibleGzip` encode NodeId
+values with the source server's namespace URI when it is known, for example
+`nsu=urn:example:server;i=1020`. This does not require metadata publishing.
+
 The format produced here does not contain enough information to decode the message using the OPC UA type system. If you need to decode messages using a OPC UA JSON decoder the command-line option called `UseReversibleEncoding` can be set to `true`. If you enable this setting the output will look like as follows:
 
 ```json

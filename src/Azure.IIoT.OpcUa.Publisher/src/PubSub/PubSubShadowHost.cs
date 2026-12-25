@@ -14,15 +14,19 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
     using Microsoft.Extensions.Options;
     using Opc.Ua;
     using Opc.Ua.PubSub.Application;
+    using Opc.Ua.PubSub.DataSets;
     using Opc.Ua.PubSub.Encoding;
     using Opc.Ua.PubSub.Encoding.Json;
+    using Opc.Ua.PubSub.MetaData;
     using Opc.Ua.PubSub.Transports;
     using System;
+    using System.Buffers;
     using System.Collections.Generic;
     using System.IO;
     using System.IO.Compression;
     using System.Linq;
     using System.Runtime.CompilerServices;
+    using System.Text.Json;
     using System.Threading;
     using System.Threading.Tasks;
 
@@ -647,15 +651,15 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             ArgumentNullException.ThrowIfNull(encodingRegistry);
             configuration = PubSubConfigurationTranslator.CreateEmpty();
             var egress = services.GetService<PubSubShadowEgressRegistration>();
+            var sources = services.GetRequiredService<ManagedPubSubDataSetSourceRegistry>();
             var builder = new PubSubApplicationBuilder(new ServiceProviderTelemetryContext(services))
                 .WithApplicationId("azure-iiot-publisher-shadow")
                 .UseConfiguration(configuration)
-                .AddEncoder(new ShadowJsonEncoder(encodingRegistry))
+                .AddEncoder(new ShadowJsonEncoder(encodingRegistry, sources: sources))
                 .AddEncoder(new ShadowUadpEncoder(encodingRegistry))
                 .AddDecoder(new Opc.Ua.PubSub.Encoding.Json.JsonDecoder())
                 .AddDecoder(new Opc.Ua.PubSub.Encoding.Uadp.UadpDecoder())
-                .WithDataSetSourceProvider(services.GetRequiredService<
-                    ManagedPubSubDataSetSourceRegistry>());
+                .WithDataSetSourceProvider(sources);
             if (egress is null)
             {
                 builder
@@ -856,6 +860,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
     /// </summary>
     internal sealed record class PubSubShadowWriterProfile
     {
+        public required string DataSetName { get; init; }
         public required uint DataSetMessageContentMask { get; init; }
         public required string DataSetWriterName { get; init; }
     }
@@ -1155,10 +1160,11 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
 
     internal sealed class ShadowJsonEncoder : INetworkMessageEncoder
     {        public ShadowJsonEncoder(PubSubShadowEncodingRegistry encodings,
-            IPubSubShadowEncodingObserver? observer = null)
+            IPubSubShadowEncodingObserver? observer = null, IDataSetSourceProvider? sources = null)
         {
             _encodings = encodings ?? throw new ArgumentNullException(nameof(encodings));
             _observer = observer;
+            _sources = sources;
         }
 
         public string TransportProfileUri => Profiles.PubSubMqttJsonTransport;
@@ -1186,11 +1192,141 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     await _compact.EncodeAsync(networkMessage, context, cancellationToken)
                         .ConfigureAwait(false),
                 PubSubShadowEncoding.JsonReversible or PubSubShadowEncoding.JsonReversibleGzip =>
-                    await _verbose.EncodeAsync(networkMessage, context, cancellationToken)
+                    await EncodeVerboseAsync(networkMessage, marker.Profile, context, cancellationToken)
                         .ConfigureAwait(false),
                 _ => throw new InvalidOperationException(
                     $"Shadow JSON encoder cannot encode '{marker.Encoding}' messages.")
             };
+        }
+
+        private async ValueTask<ReadOnlyMemory<byte>> EncodeVerboseAsync(
+            PubSubNetworkMessage message, PubSubShadowMessageProfile? profile,
+            PubSubNetworkMessageContext context, CancellationToken cancellationToken)
+        {
+            if (message is JsonMetaDataMessage announcement)
+            {
+                var metaData = announcement.MetaDataPayload ?? announcement.MetaData;
+                return await _verbose.EncodeAsync(message,
+                    WithNamespaces(context, metaData?.Namespaces ?? []), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            if (message is not Opc.Ua.PubSub.Encoding.Json.JsonNetworkMessage json ||
+                json.DataSetMessages.Count == 0)
+            {
+                return await _verbose.EncodeAsync(message, context, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            if (json.DataSetMessages.Count == 1)
+            {
+                return await _verbose.EncodeAsync(json, WithNamespaces(context,
+                    GetNamespaces(json, json.DataSetMessages[0], profile, context)),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            var namespaces = new ArrayOf<string>[json.DataSetMessages.Count];
+            for (var i = 0; i < namespaces.Length; i++)
+            {
+                namespaces[i] = GetNamespaces(json, json.DataSetMessages[i], profile, context);
+            }
+            if (json.SingleMessageMode ||
+                (json.ContentMask & JsonNetworkMessageContentMask.SingleDataSetMessage) != 0)
+            {
+                return await _verbose.EncodeAsync(json, context, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            if (namespaces.All(table => table.Span.SequenceEqual(namespaces[0].Span)))
+            {
+                return await _verbose.EncodeAsync(json, WithNamespaces(context, namespaces[0]),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            // The SDK accepts one namespace table per encoding call. Encode each
+            // entry with its own table, then keep the original network envelope.
+            var buffer = new ArrayBufferWriter<byte>();
+            using var writer = new Utf8JsonWriter(buffer);
+            using var first = await EncodeEntryAsync(0).ConfigureAwait(false);
+            if (first.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                await WriteMessagesAsync(first.RootElement).ConfigureAwait(false);
+            }
+            else
+            {
+                writer.WriteStartObject();
+                foreach (var member in first.RootElement.EnumerateObject())
+                {
+                    if (member.NameEquals("Messages"))
+                    {
+                        writer.WritePropertyName("Messages");
+                        await WriteMessagesAsync(member.Value).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        member.WriteTo(writer);
+                    }
+                }
+                writer.WriteEndObject();
+            }
+            writer.Flush();
+            return buffer.WrittenMemory;
+
+            async ValueTask<JsonDocument> EncodeEntryAsync(int index)
+            {
+                var entry = json with { DataSetMessages = [json.DataSetMessages[index]] };
+                var encoded = await _verbose.EncodeAsync(entry, WithNamespaces(context,
+                    namespaces[index]), cancellationToken).ConfigureAwait(false);
+                return JsonDocument.Parse(encoded);
+            }
+
+            async ValueTask WriteMessagesAsync(JsonElement firstMessages)
+            {
+                writer.WriteStartArray();
+                firstMessages[0].WriteTo(writer);
+                for (var i = 1; i < namespaces.Length; i++)
+                {
+                    using var entry = await EncodeEntryAsync(i).ConfigureAwait(false);
+                    var entries = entry.RootElement.ValueKind == JsonValueKind.Array
+                        ? entry.RootElement : entry.RootElement.GetProperty("Messages");
+                    entries[0].WriteTo(writer);
+                }
+                writer.WriteEndArray();
+            }
+        }
+
+        private ArrayOf<string> GetNamespaces(Opc.Ua.PubSub.Encoding.Json.JsonNetworkMessage message,
+            PubSubDataSetMessage dataSet, PubSubShadowMessageProfile? profile,
+            PubSubNetworkMessageContext context)
+        {
+            if (profile is not null &&
+                profile.Writers.TryGetValue(dataSet.DataSetWriterId, out var writer) &&
+                _sources?.TryGetSource(writer.DataSetName, out var source) == true)
+            {
+                return source is ManagedPubSubDataSetSource managed
+                    ? managed.NamespaceUris : source.BuildMetaData()?.Namespaces ?? [];
+            }
+            if (message.DataSetMessages.Count == 1 && message.MetaData is { } metaData)
+            {
+                return metaData.Namespaces;
+            }
+            var key = new DataSetMetaDataKey(message.PublisherId, message.WriterGroupId ?? 0,
+                dataSet.DataSetWriterId, message.DataSetClassId, dataSet.MetaDataVersion.MajorVersion);
+            var match = context.MetaDataRegistry.TryGet(in key, out var registered);
+            return match is MetaDataMatchResult.Match or MetaDataMatchResult.MinorVersionMismatch
+                ? registered?.Namespaces ?? [] : [];
+        }
+
+        private static PubSubNetworkMessageContext WithNamespaces(
+            PubSubNetworkMessageContext context, ArrayOf<string> namespaces)
+        {
+            if (namespaces.Count <= 1)
+            {
+                return context;
+            }
+            var stackContext = new ServiceMessageContext(context.MessageContext,
+                context.MessageContext.Telemetry)
+            {
+                NamespaceUris = new NamespaceTable(namespaces.ToArray())
+            };
+            return new PubSubNetworkMessageContext(stackContext, context.MetaDataRegistry,
+                context.Diagnostics, context.TimeProvider, context.UadpActionFieldEncoding);
         }
 
         /// <summary>
@@ -1248,6 +1384,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
 
         private readonly PubSubShadowEncodingRegistry _encodings;
         private readonly IPubSubShadowEncodingObserver? _observer;
+        private readonly IDataSetSourceProvider? _sources;
         private readonly Opc.Ua.PubSub.Encoding.Json.JsonEncoder _compact =
             new(JsonEncodingMode.Compact);
         private readonly Opc.Ua.PubSub.Encoding.Json.JsonEncoder _verbose =

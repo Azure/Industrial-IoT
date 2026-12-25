@@ -265,7 +265,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     break;
                 }
                 yield return new ManagedPubSubNotification(dataSetName, timestamp,
-                    kind, fields, frame);
+                    kind, fields, frame)
+                {
+                    NamespaceUris = notification.ServiceMessageContext.NamespaceUris
+                };
             }
 
             //
