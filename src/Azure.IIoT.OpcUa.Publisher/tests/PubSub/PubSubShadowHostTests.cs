@@ -30,6 +30,7 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
     using System.IO.Compression;
     using System.Linq;
     using System.Text;
+    using System.Text.Json;
     using System.Threading;
     using System.Threading.Tasks;
     using Xunit;
@@ -720,6 +721,67 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
                 reversible.Payload, CreateContext()));
         }
 
+        [Theory]
+        [InlineData(MessageEncoding.JsonReversible, 1, true)]
+        [InlineData(MessageEncoding.JsonReversible, 2, true)]
+        [InlineData(MessageEncoding.JsonReversible, 2, false)]
+        [InlineData(MessageEncoding.JsonReversibleGzip, 2, true)]
+        public async Task ActualReversibleWriterGroupUsesEachWritersNamespaceAsync(
+            MessageEncoding encoding, int writerCount, bool networkHeader)
+        {
+            var group = CreateWriterGroup("group", "writer", encoding);
+            group.MessageSettings = new WriterGroupMessageSettingsModel
+            {
+                NetworkMessageContentMask = NetworkMessageContentFlags.DataSetMessageHeader |
+                    (networkHeader ? NetworkMessageContentFlags.NetworkMessageHeader : 0)
+            };
+            if (writerCount == 2)
+            {
+                group.DataSetWriters = [.. group.DataSetWriters!,
+                    Assert.Single(CreateWriterGroup("group", "other", encoding).DataSetWriters!)];
+            }
+            var writers = group.DataSetWriters!.ToArray();
+            var sources = writers.Select(writer =>
+            {
+                writer.DataSetFieldContentMask = DataSetFieldContentFlags.SourceTimestamp;
+                return new ValueDataSetSource(writer.DataSet!.Name!,
+                    new Variant(new NodeId(1020u, 2)), $"urn:test:{writer.Id}");
+            }).ToArray();
+
+            var captures = await CaptureActualWriterGroupAsync(group, sources,
+                includeStartupCaptures: true);
+            var data = Assert.Single(captures, c => networkHeader
+                ? GetPayload(c).Contains("\"ua-data\"", StringComparison.Ordinal)
+                : GetPayload(c).StartsWith('['));
+            using var json = JsonDocument.Parse(GetPayload(data));
+            var messages = networkHeader
+                ? json.RootElement.GetProperty("Messages") : json.RootElement;
+            Assert.Equal(writerCount, messages.GetArrayLength());
+            var announcedNamespaces = new HashSet<string>();
+            foreach (var capture in captures)
+            {
+                using var announcement = JsonDocument.Parse(GetPayload(capture));
+                var root = announcement.RootElement;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.GetProperty("MessageType").GetString() == "ua-metadata")
+                {
+                    announcedNamespaces.Add(root.GetProperty("MetaData")
+                        .GetProperty("Namespaces")[2].GetString()!);
+                }
+            }
+            for (var i = 0; i < writerCount; i++)
+            {
+                Assert.Contains($"urn:test:{writers[i].Id}", announcedNamespaces);
+                var field = messages[i].GetProperty("Payload").GetProperty("Value");
+                Assert.Equal($"nsu=urn:test:{writers[i].Id};i=1020",
+                    field.GetProperty("Value").GetString());
+            }
+
+            string GetPayload(PubSubShadowCapture capture) =>
+                encoding == MessageEncoding.JsonReversibleGzip
+                    ? Decompress(capture.Payload) : Encoding.UTF8.GetString(capture.Payload.Span);
+        }
+
         [Fact]
         public async Task ActualJsonGzipWriterGroupCompressesCompactJsonAsync()
         {
@@ -877,12 +939,22 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
         private static async Task<PubSubShadowCapture> CaptureActualWriterGroupAsync(
             MessageEncoding encoding)
         {
+            var group = CreateWriterGroup("group", "writer", encoding);
+            return (await CaptureActualWriterGroupAsync(group, [new ValueDataSetSource()])).First();
+        }
+
+        private static async Task<PubSubShadowCapture[]> CaptureActualWriterGroupAsync(
+            WriterGroupModel writerGroup, ValueDataSetSource[] sources,
+            bool includeStartupCaptures = false)
+        {
             var services = new ServiceCollection();
             services.AddLogging();
             await using var provider = services.BuildServiceProvider();
             var identities = new PubSubIdentityRegistry(new PubSubTestIdentityStore());
-            var translator = new PubSubConfigurationTranslator();
-            var writerGroup = CreateWriterGroup("group", "writer", encoding);
+            var translator = new PubSubConfigurationTranslator(Options.Create(new PublisherOptions
+            {
+                UseStandardsCompliantEncoding = includeStartupCaptures
+            }));
             writerGroup.PublishingInterval = TimeSpan.FromDays(1);
             PubSubShadowConfigurationTranslation translation;
             await using (var transaction = await identities.BeginAsync())
@@ -895,11 +967,10 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
             encodings.Replace(translation.Encodings);
             var captures = new InMemoryPubSubShadowCaptureSink();
             var state = new PubSubShadowRuntimeStateProvider();
-            await using var application = new PubSubApplicationBuilder(
+            var builder = new PubSubApplicationBuilder(
                 new ServiceProviderTelemetryContext(provider))
                 .WithApplicationId("pubsub-shadow-actual-test")
                 .UseConfiguration(translation.Configuration)
-                .AddDataSetSource("dataset-writer", new ValueDataSetSource())
                 .AddTransportFactory(new NoEgressPubSubTransportFactory(
                     Profiles.PubSubMqttJsonTransport, PubSubShadowEncoding.Json,
                     captures, state, encodings))
@@ -909,8 +980,12 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
                 .AddEncoder(new ShadowJsonEncoder(encodings))
                 .AddEncoder(new Opc.Ua.PubSub.Encoding.Uadp.UadpEncoder())
                 .AddDecoder(new JsonDecoder())
-                .AddDecoder(new UadpDecoder())
-                .Build();
+                .AddDecoder(new UadpDecoder());
+            foreach (var source in sources)
+            {
+                builder.AddDataSetSource(source.Name, source);
+            }
+            await using var application = builder.Build();
 
             await application.StartAsync();
             var connection = Assert.Single(application.Connections);
@@ -920,7 +995,7 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
 
             await group.PublishOnceAsync();
 
-            return captures.Captures.Skip(initialCaptureCount).First();
+            return captures.Captures.Skip(includeStartupCaptures ? 0 : initialCaptureCount).ToArray();
         }
 
         private static string Decompress(ReadOnlyMemory<byte> payload)
@@ -1132,23 +1207,33 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
         private sealed class ValueDataSetSource : IPublishedDataSetSource
         {
             public ValueDataSetSource(string name = "dataset-writer", int value = 42)
+                : this(name, new Variant(value))
             {
-                _name = name;
-                _value = value;
             }
+
+            public ValueDataSetSource(string name, Variant value, string? namespaceUri = null)
+            {
+                Name = name;
+                _value = value;
+                _namespaceUri = namespaceUri;
+            }
+
+            public string Name { get; }
 
             public DataSetMetaDataType BuildMetaData()
             {
                 return new DataSetMetaDataType
                 {
-                    Name = _name,
+                    Name = Name,
+                    Namespaces = _namespaceUri is null
+                        ? [] : [Namespaces.OpcUa, "urn:test:unused", _namespaceUri],
                     Fields =
                     [
                         new FieldMetaData
                         {
                             Name = "Value",
-                            BuiltInType = (byte)DataTypes.Int32,
-                            DataType = DataTypeIds.Int32,
+                            BuiltInType = (byte)_value.TypeInfo.BuiltInType,
+                            DataType = new NodeId((uint)_value.TypeInfo.BuiltInType),
                             ValueRank = ValueRanks.Scalar
                         }
                     ],
@@ -1170,13 +1255,13 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
                         [new DataSetField
                         {
                             Name = "Value",
-                            Value = new Variant(_value)
+                            Value = _value
                         }],
                         DateTimeUtc.From(DateTimeOffset.UnixEpoch)));
             }
 
-            private readonly string _name;
-            private readonly int _value;
+            private readonly Variant _value;
+            private readonly string? _namespaceUri;
         }
 
         private sealed class BlockingEncoderObserver : IPubSubShadowEncodingObserver

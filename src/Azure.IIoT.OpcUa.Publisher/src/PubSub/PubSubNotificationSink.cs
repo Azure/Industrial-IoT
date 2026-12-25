@@ -203,6 +203,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 _ => PubSubDataSetMessageType.KeyFrame
             };
             var fallback = notification.PublishTimestamp ?? notification.CreatedTimestamp;
+            var namespaceUris = notification.ServiceMessageContext.NamespaceUris.ToArray();
             var queues = new List<(string Name, List<DataValue> Values)>();
             var byName = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var item in notification.Notifications)
@@ -265,7 +266,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     break;
                 }
                 yield return new ManagedPubSubNotification(dataSetName, timestamp,
-                    kind, fields, frame);
+                    kind, fields, frame)
+                {
+                    NamespaceUris = namespaceUris
+                };
             }
 
             //
@@ -285,7 +289,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                         continue;
                     }
                     yield return new ManagedPubSubNotification(dataSetName, fieldName,
-                        fallback, resolved, ManagedPubSubNotificationKind.Extension);
+                        fallback, resolved, ManagedPubSubNotificationKind.Extension)
+                    {
+                        NamespaceUris = namespaceUris
+                    };
                 }
             }
         }
