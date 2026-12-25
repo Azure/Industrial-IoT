@@ -217,7 +217,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         /// </summary>
         public DataValue Value => Fields.Count == 0 ? new DataValue() : Fields[0].Value;
 
-        internal NamespaceTable? NamespaceUris { get; init; }
+        internal ArrayOf<string>? NamespaceUris { get; init; }
 
         /// <summary>
         /// Creates another notification referring to the same values.
@@ -786,7 +786,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             }
         }
 
-        internal ArrayOf<string> NamespaceUris
+        private ArrayOf<string> NamespaceUris
         {
             get
             {
@@ -800,6 +800,18 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
 
         public event EventHandler? MetaDataChanged;
 
+        internal static bool TryGetSampleNamespaces(ConfigurationVersionDataType version,
+            out ArrayOf<string> namespaces)
+        {
+            if (kSampleNamespaces.TryGetValue(version, out var sample))
+            {
+                namespaces = sample.Uris;
+                return true;
+            }
+            namespaces = [];
+            return false;
+        }
+
         public ValueTask<PublishedDataSetSnapshot> SampleAsync(
             DataSetMetaDataType metaData, CancellationToken cancellationToken = default)
         {
@@ -811,12 +823,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 {
                     Interlocked.Exchange(ref _keyFrameWatermark,
                         Interlocked.Read(ref _sequence));
+                    var fields = SnapshotCurrentData(out var namespaces);
                     return new ValueTask<PublishedDataSetSnapshot>(new PublishedDataSetSnapshot(
-                        metaData.ConfigurationVersion ?? new ConfigurationVersionDataType
-                        {
-                            MajorVersion = 1
-                        },
-                        SnapshotCurrentData(),
+                        CreateSampleVersion(metaData, namespaces),
+                        fields,
                         DateTimeUtc.From(DateTimeOffset.UtcNow),
                         PubSubDataSetMessageType.KeyFrame));
                 }
@@ -841,7 +851,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     // writes no payload for a keep alive, so the fields stay
                     // off the wire; they only make the message exist.
                     //
-                    var retained = SnapshotCurrentData();
+                    var retained = SnapshotCurrentData(out _);
                     if (retained.Count == 0)
                     {
                         //
@@ -861,21 +871,16 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                         DateTimeUtc.From(notification.Timestamp),
                         PubSubDataSetMessageType.KeepAlive));
                 }
-                return new ValueTask<PublishedDataSetSnapshot>(new PublishedDataSetSnapshot(
-                    metaData.ConfigurationVersion ?? new ConfigurationVersionDataType
-                    {
-                        MajorVersion = 1
-                    },
-                    //
-                    // Every field of the occurrence is published as one payload.
-                    // Splitting them would destroy an event or condition
-                    // occurrence and would emit one message per changed value
-                    // for data, where the writer path emits one per publish.
-                    //
-                    WithExtensionFields(notification.Fields
+                // Every field of the occurrence is published as one payload.
+                // Splitting them would destroy an event or condition occurrence.
+                var sampleNamespaces = pending.Namespaces;
+                var fieldsWithExtensions = WithExtensionFields(notification.Fields
                         .Select(field => ToField(field.Name, new ManagedRetainedField(
-                            field, notification.Timestamp, notification.Kind)))
-                        .ToList()),
+                            field, notification.Timestamp, notification.Kind, pending.Namespaces)))
+                        .ToList(), ref sampleNamespaces);
+                return new ValueTask<PublishedDataSetSnapshot>(new PublishedDataSetSnapshot(
+                    CreateSampleVersion(metaData, sampleNamespaces),
+                    fieldsWithExtensions,
                     DateTimeUtc.From(notification.Timestamp),
                     //
                     // The subscription already classified this occurrence, so
@@ -952,6 +957,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 }
                 long sequence;
                 var metadataChanged = UpdateNamespaces(copy.NamespaceUris);
+                var namespaces = copy.NamespaceUris ?? NamespaceUris;
                 if (copy.Kind == ManagedPubSubNotificationKind.MetaData)
                 {
                     //
@@ -986,7 +992,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                         foreach (var field in copy.Fields)
                         {
                             _extensionFields[field.Name] = new ManagedRetainedField(
-                                field, copy.Timestamp, copy.Kind);
+                                field, copy.Timestamp, copy.Kind, namespaces);
                             metadataChanged |= _knownFields.TryAdd(field.Name,
                                 ManagedFieldType.From(field.Value));
                         }
@@ -1011,7 +1017,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                         foreach (var field in copy.Fields)
                         {
                             var retained = new ManagedRetainedField(field,
-                                copy.Timestamp, copy.Kind);
+                                copy.Timestamp, copy.Kind, namespaces);
                             _currentData.AddOrUpdate(field.Name,
                                 new ManagedCurrentData(retained, sequence), (_, _) =>
                                     new ManagedCurrentData(retained, sequence));
@@ -1045,7 +1051,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                         _stop.Token, _pendingWrite.Token);
                     await _pending.Writer.WriteAsync(
-                        new ManagedPendingNotification(copy, sequence), linked.Token)
+                        new ManagedPendingNotification(copy, sequence, namespaces), linked.Token)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (
@@ -1061,23 +1067,49 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             }
         }
 
-        private bool UpdateNamespaces(NamespaceTable? namespaceUris)
+        private bool UpdateNamespaces(ArrayOf<string>? namespaceUris)
         {
-            if (namespaceUris is null)
+            if (namespaceUris is not { } table)
             {
                 return false;
             }
             lock (_stateGate)
             {
-                if (ReferenceEquals(_namespaceTable, namespaceUris) &&
-                    _namespaceUris.Count == namespaceUris.Count)
+                if (_namespaceUris.Span.SequenceEqual(table.Span))
                 {
                     return false;
                 }
-                _namespaceTable = namespaceUris;
-                _namespaceUris = namespaceUris.ToArray();
+                _namespaceUris = table;
                 return _resolvedMetaData is null;
             }
+        }
+
+        private static ConfigurationVersionDataType CreateSampleVersion(
+            DataSetMetaDataType metaData, ArrayOf<string> namespaces)
+        {
+            // The native writer passes this instance from the snapshot to the
+            // DataSetMessage. Associate the table without changing the wire version.
+            var version = new ConfigurationVersionDataType
+            {
+                MajorVersion = metaData.ConfigurationVersion?.MajorVersion ?? 1,
+                MinorVersion = metaData.ConfigurationVersion?.MinorVersion ?? 0
+            };
+            kSampleNamespaces.Add(version, new SampleNamespaceTable(namespaces));
+            return version;
+        }
+
+        private static bool TryIncludeNamespaces(ref ArrayOf<string> current, ArrayOf<string> next)
+        {
+            var common = Math.Min(current.Count, next.Count);
+            if (!current.Span[..common].SequenceEqual(next.Span[..common]))
+            {
+                return false;
+            }
+            if (current.Count < next.Count)
+            {
+                current = next;
+            }
+            return true;
         }
 
         /// <summary>
@@ -1101,7 +1133,8 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         /// carried only the changed fields would not reproduce it.
         /// </summary>
         /// <param name="fields">The fields of the occurrence.</param>
-        private ArrayOf<DataSetField> WithExtensionFields(List<DataSetField> fields)
+        private ArrayOf<DataSetField> WithExtensionFields(List<DataSetField> fields,
+            ref ArrayOf<string> namespaces)
         {
             lock (_stateGate)
             {
@@ -1113,7 +1146,8 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     StringComparer.Ordinal))
                 {
                     if (fields.Exists(field => field.Name == name) ||
-                        !_extensionFields.TryGetValue(name, out var extension))
+                        !_extensionFields.TryGetValue(name, out var extension) ||
+                        !TryIncludeNamespaces(ref namespaces, extension.Namespaces))
                     {
                         continue;
                     }
@@ -1151,8 +1185,9 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             };
         }
 
-        private ArrayOf<DataSetField> SnapshotCurrentData()
+        private ArrayOf<DataSetField> SnapshotCurrentData(out ArrayOf<string> namespaces)
         {
+            namespaces = NamespaceUris;
             var fields = new List<DataSetField>();
             foreach (var name in _knownFields.Keys.OrderBy(name => name,
                 StringComparer.Ordinal))
@@ -1168,7 +1203,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 {
                     _ = _extensionFields.TryGetValue(name, out retained);
                 }
-                fields.Add(ToField(name, retained));
+                // Retained state can straddle a reconnect. Treat a stale field
+                // as missing instead of relabeling its indexes with the new table.
+                fields.Add(ToField(name, retained is not null &&
+                    TryIncludeNamespaces(ref namespaces, retained.Namespaces) ? retained : null));
             }
             return [.. fields];
         }
@@ -1189,7 +1227,6 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         private readonly IManagedPubSubDataPublicationObserver? _observer;
         private readonly PubSubFieldEncoding _fieldEncoding;
         private DataSetMetaDataType? _resolvedMetaData;
-        private NamespaceTable? _namespaceTable;
         private ArrayOf<string> _namespaceUris;
         private Task? _pump;
         private int _keyFrameRequested;
@@ -1198,8 +1235,13 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         private long _sequence;
         private long _keyFrameWatermark;
 
+        private static readonly ConditionalWeakTable<ConfigurationVersionDataType,
+            SampleNamespaceTable> kSampleNamespaces = new();
+
+        private sealed record class SampleNamespaceTable(ArrayOf<string> Uris);
+
         private sealed record class ManagedPendingNotification(
-            ManagedPubSubNotification Notification, long Sequence);
+            ManagedPubSubNotification Notification, long Sequence, ArrayOf<string> Namespaces);
 
         private sealed record class ManagedCurrentData(
             ManagedRetainedField Field, long Sequence);
@@ -1209,7 +1251,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         /// kind of the occurrence it arrived on.
         /// </summary>
         private sealed record class ManagedRetainedField(ManagedPubSubField Field,
-            DateTimeOffset Timestamp, ManagedPubSubNotificationKind Kind);
+            DateTimeOffset Timestamp, ManagedPubSubNotificationKind Kind, ArrayOf<string> Namespaces);
 
         private sealed record class ManagedFieldType(BuiltInType BuiltInType,
             NodeId DataType, int ValueRank)

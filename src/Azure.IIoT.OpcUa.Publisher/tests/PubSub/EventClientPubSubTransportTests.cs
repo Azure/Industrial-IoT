@@ -2101,6 +2101,50 @@ namespace Azure.IIoT.OpcUa.Publisher.Tests.PubSub
         }
 
         [Fact]
+        public async Task QueuedSamplesKeepTheirNamespaceMappingAcrossReconnectsAsync()
+        {
+            var buffer = new ManagedPubSubNotificationBuffer(8);
+            await using var provider = new ManagedPubSubNotificationDataSourceProvider(buffer);
+            var managed = Assert.IsAssignableFrom<IManagedPubSubDataSource>(
+                await provider.CreateAsync("data", new PublishedDataSetModel { Name = "data" }));
+            await using var source = new ManagedPubSubDataSetSource("data", managed);
+            source.Start();
+
+            var value = new DataValue(new Variant(new NodeId(1020u, 1)));
+            await buffer.EnqueueAsync(new ManagedPubSubNotification(
+                "data", "first", DateTimeOffset.UnixEpoch, value)
+            {
+                NamespaceUris = new ArrayOf<string>(new[] { Namespaces.OpcUa, "urn:test:first" })
+            });
+            await buffer.EnqueueAsync(new ManagedPubSubNotification(
+                "data", "second", DateTimeOffset.UnixEpoch, value)
+            {
+                NamespaceUris = new ArrayOf<string>(new[] { Namespaces.OpcUa, "urn:test:second" })
+            });
+            await WaitUntilAsync(() => source.PendingCount == 2);
+
+            var metadata = source.BuildMetaData();
+            Assert.Equal("urn:test:second", metadata.Namespaces[1]);
+            foreach (var expected in new[] { "urn:test:first", "urn:test:second" })
+            {
+                var sample = await source.SampleAsync(metadata);
+                Assert.Single(sample.Fields.ToArray());
+                Assert.True(ManagedPubSubDataSetSource.TryGetSampleNamespaces(
+                    sample.MetaDataVersion, out var namespaces));
+                Assert.Equal(expected, namespaces[1]);
+            }
+
+            source.RequestKeyFrame();
+            var keyframe = await source.SampleAsync(metadata);
+            Assert.Equal(2, keyframe.Fields.Count);
+            Assert.True(keyframe.Fields[0].Value.IsNull);
+            Assert.False(keyframe.Fields[1].Value.IsNull);
+            Assert.True(ManagedPubSubDataSetSource.TryGetSampleNamespaces(
+                keyframe.MetaDataVersion, out var retainedNamespaces));
+            Assert.Equal("urn:test:second", retainedNamespaces[1]);
+        }
+
+        [Fact]
         public async Task KeyframeWatermarkSuppressesObsoleteDataButPreservesQueuedEventsAsync()
         {
             var buffer = new ManagedPubSubNotificationBuffer(8);

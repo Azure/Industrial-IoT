@@ -14,7 +14,6 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
     using Microsoft.Extensions.Options;
     using Opc.Ua;
     using Opc.Ua.PubSub.Application;
-    using Opc.Ua.PubSub.DataSets;
     using Opc.Ua.PubSub.Encoding;
     using Opc.Ua.PubSub.Encoding.Json;
     using Opc.Ua.PubSub.MetaData;
@@ -651,15 +650,15 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             ArgumentNullException.ThrowIfNull(encodingRegistry);
             configuration = PubSubConfigurationTranslator.CreateEmpty();
             var egress = services.GetService<PubSubShadowEgressRegistration>();
-            var sources = services.GetRequiredService<ManagedPubSubDataSetSourceRegistry>();
             var builder = new PubSubApplicationBuilder(new ServiceProviderTelemetryContext(services))
                 .WithApplicationId("azure-iiot-publisher-shadow")
                 .UseConfiguration(configuration)
-                .AddEncoder(new ShadowJsonEncoder(encodingRegistry, sources: sources))
+                .AddEncoder(new ShadowJsonEncoder(encodingRegistry))
                 .AddEncoder(new ShadowUadpEncoder(encodingRegistry))
                 .AddDecoder(new Opc.Ua.PubSub.Encoding.Json.JsonDecoder())
                 .AddDecoder(new Opc.Ua.PubSub.Encoding.Uadp.UadpDecoder())
-                .WithDataSetSourceProvider(sources);
+                .WithDataSetSourceProvider(services.GetRequiredService<
+                    ManagedPubSubDataSetSourceRegistry>());
             if (egress is null)
             {
                 builder
@@ -860,7 +859,6 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
     /// </summary>
     internal sealed record class PubSubShadowWriterProfile
     {
-        public required string DataSetName { get; init; }
         public required uint DataSetMessageContentMask { get; init; }
         public required string DataSetWriterName { get; init; }
     }
@@ -1160,11 +1158,10 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
 
     internal sealed class ShadowJsonEncoder : INetworkMessageEncoder
     {        public ShadowJsonEncoder(PubSubShadowEncodingRegistry encodings,
-            IPubSubShadowEncodingObserver? observer = null, IDataSetSourceProvider? sources = null)
+            IPubSubShadowEncodingObserver? observer = null)
         {
             _encodings = encodings ?? throw new ArgumentNullException(nameof(encodings));
             _observer = observer;
-            _sources = sources;
         }
 
         public string TransportProfileUri => Profiles.PubSubMqttJsonTransport;
@@ -1192,7 +1189,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                     await _compact.EncodeAsync(networkMessage, context, cancellationToken)
                         .ConfigureAwait(false),
                 PubSubShadowEncoding.JsonReversible or PubSubShadowEncoding.JsonReversibleGzip =>
-                    await EncodeVerboseAsync(networkMessage, marker.Profile, context, cancellationToken)
+                    await EncodeVerboseAsync(networkMessage, context, cancellationToken)
                         .ConfigureAwait(false),
                 _ => throw new InvalidOperationException(
                     $"Shadow JSON encoder cannot encode '{marker.Encoding}' messages.")
@@ -1200,7 +1197,7 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
         }
 
         private async ValueTask<ReadOnlyMemory<byte>> EncodeVerboseAsync(
-            PubSubNetworkMessage message, PubSubShadowMessageProfile? profile,
+            PubSubNetworkMessage message,
             PubSubNetworkMessageContext context, CancellationToken cancellationToken)
         {
             if (message is JsonMetaDataMessage announcement)
@@ -1219,13 +1216,13 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             if (json.DataSetMessages.Count == 1)
             {
                 return await _verbose.EncodeAsync(json, WithNamespaces(context,
-                    GetNamespaces(json, json.DataSetMessages[0], profile, context)),
+                    GetNamespaces(json, json.DataSetMessages[0], context)),
                     cancellationToken).ConfigureAwait(false);
             }
             var namespaces = new ArrayOf<string>[json.DataSetMessages.Count];
             for (var i = 0; i < namespaces.Length; i++)
             {
-                namespaces[i] = GetNamespaces(json, json.DataSetMessages[i], profile, context);
+                namespaces[i] = GetNamespaces(json, json.DataSetMessages[i], context);
             }
             if (json.SingleMessageMode ||
                 (json.ContentMask & JsonNetworkMessageContentMask.SingleDataSetMessage) != 0)
@@ -1273,7 +1270,9 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
                 var entry = json with { DataSetMessages = [json.DataSetMessages[index]] };
                 var encoded = await _verbose.EncodeAsync(entry, WithNamespaces(context,
                     namespaces[index]), cancellationToken).ConfigureAwait(false);
-                return JsonDocument.Parse(encoded);
+                // The SDK validates each field at depth 64 before wrapping it
+                // in the network object, Messages array, dataset and Payload.
+                return JsonDocument.Parse(encoded, new JsonDocumentOptions { MaxDepth = 68 });
             }
 
             async ValueTask WriteMessagesAsync(JsonElement firstMessages)
@@ -1291,16 +1290,14 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
             }
         }
 
-        private ArrayOf<string> GetNamespaces(Opc.Ua.PubSub.Encoding.Json.JsonNetworkMessage message,
-            PubSubDataSetMessage dataSet, PubSubShadowMessageProfile? profile,
+        private static ArrayOf<string> GetNamespaces(
+            Opc.Ua.PubSub.Encoding.Json.JsonNetworkMessage message, PubSubDataSetMessage dataSet,
             PubSubNetworkMessageContext context)
         {
-            if (profile is not null &&
-                profile.Writers.TryGetValue(dataSet.DataSetWriterId, out var writer) &&
-                _sources?.TryGetSource(writer.DataSetName, out var source) == true)
+            if (ManagedPubSubDataSetSource.TryGetSampleNamespaces(dataSet.MetaDataVersion,
+                out var namespaces))
             {
-                return source is ManagedPubSubDataSetSource managed
-                    ? managed.NamespaceUris : source.BuildMetaData()?.Namespaces ?? [];
+                return namespaces;
             }
             if (message.DataSetMessages.Count == 1 && message.MetaData is { } metaData)
             {
@@ -1384,7 +1381,6 @@ namespace Azure.IIoT.OpcUa.Publisher.PubSub
 
         private readonly PubSubShadowEncodingRegistry _encodings;
         private readonly IPubSubShadowEncodingObserver? _observer;
-        private readonly IDataSetSourceProvider? _sources;
         private readonly Opc.Ua.PubSub.Encoding.Json.JsonEncoder _compact =
             new(JsonEncodingMode.Compact);
         private readonly Opc.Ua.PubSub.Encoding.Json.JsonEncoder _verbose =
